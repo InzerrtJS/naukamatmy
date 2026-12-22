@@ -768,12 +768,22 @@ function drawQuestions(ids, n, seen = new Set(), rnd = Math.random) {
   return shuffle([...fresh, ...old].slice(0, k));
 }
 
-// Czy ustawienie, że zestaw `id` wymaga zestawu `target`, utworzyłoby pętlę (A wymaga B, B wymaga A)?
-function unlockCycle(list, id, target) {
-  const by = new Map(list.map(z => [z.id, z.unlock_quiz_id]));
-  const seen = new Set();
-  for (let cur = target; cur && !seen.has(cur); cur = by.get(cur)) { if (cur === id) return true; seen.add(cur); }
+// Czy ustawienie, że zestaw `id` wymaga zestawu `target`, utworzyłoby pętlę (A czeka na B, B na A – także przez kilka zestawów)?
+// deps: Map(id zestawu → tablica id zestawów, których on wymaga)
+function unlockCycle(deps, id, target) {
+  const seen = new Set(), stack = [target];
+  while (stack.length) {
+    const cur = stack.pop();
+    if (cur === id) return true;
+    if (seen.has(cur)) continue;
+    seen.add(cur);
+    (deps.get(cur) || []).forEach(x => stack.push(x));
+  }
   return false;
+}
+// Opis warunków odblokowania, np. „5× „A” i 2× „B” (≥70%)”.
+function unlockText(conds, mode, titleOf) {
+  return conds.map(k => `${k.attempts}× „${titleOf(k.required_quiz_id)}”${k.min_percent ? ` (≥${k.min_percent}%)` : ''}`).join(mode === 'any' ? ' lub ' : ' i ');
 }
 
 /* --- profil ucznia: statystyki i osiągnięcia liczone z zapisanych podejść --- */
@@ -2078,7 +2088,7 @@ const resultsEl = document.getElementById('results');
 const studentsEl = document.getElementById('students');
 const reportsEl = document.getElementById('reports');
 
-const APP_VERSION = '2026-11-24 · odblokowywanie zestawów';
+const APP_VERSION = '2026-12-22 · wiele warunków odblokowania';
 // Motyw: auto (jak system) → jasny → ciemny; wybór pamiętany w przeglądarce
 {
   const KEY = 'quiz-theme', btn = document.getElementById('themebtn');
@@ -2751,19 +2761,20 @@ async function renderProfile(box, stu) {
 /* ==========================================================================
    NAUCZYCIEL: zestawy pytań i przypisywanie uczniom
    ========================================================================== */
-const SETS = { list: [], qq: [], as: [], students: [], cur: null, curCat: null, cats: [], orig: null, cls: '', flash: '', tf: { tags: [], mode: 'all' } };
+const SETS = { list: [], qq: [], as: [], conds: [], students: [], cur: null, curCat: null, cats: [], orig: null, cls: '', flash: '', tf: { tags: [], mode: 'all' } };
 
 async function loadSetsData() {
-  const [qz, qq, as, st, ct] = await Promise.all([
-    sb.from('quizzes').select('id,title,description,mode,published,category_id,created_at,draw_count,unlock_quiz_id,unlock_attempts,unlock_min_percent').order('created_at', { ascending: false }),
+  const [qz, qq, as, st, ct, uc] = await Promise.all([
+    sb.from('quizzes').select('id,title,description,mode,published,category_id,created_at,draw_count,unlock_mode').order('created_at', { ascending: false }),
     sb.from('quiz_questions').select('quiz_id,question_id,position'),
     sb.from('assignments').select('quiz_id,student_id'),
     sb.from('profiles').select('id,full_name,login,class_name,active').eq('role', 'student')
       .order('class_name', { ascending: true }).order('full_name', { ascending: true }),
-    sb.from('categories').select('id,name,parent_id,position')
+    sb.from('categories').select('id,name,parent_id,position'),
+    sb.from('quiz_unlock_conditions').select('quiz_id,required_quiz_id,attempts,min_percent').order('created_at', { ascending: true })
   ]);
-  for (const r of [qz, qq, as, st, ct]) if (r.error) throw r.error;
-  Object.assign(SETS, { list: qz.data, qq: qq.data, as: as.data, students: st.data, cats: ct.data });
+  for (const r of [qz, qq, as, st, ct, uc]) if (r.error) throw r.error;
+  Object.assign(SETS, { list: qz.data, qq: qq.data, as: as.data, students: st.data, cats: ct.data, conds: uc.data });
   if (SETS.curCat && SETS.curCat.id && !SETS.cats.some(c => c.id === SETS.curCat.id)) SETS.curCat = null;
   if (SETS.cur && SETS.cur.id && !SETS.list.some(z => z.id === SETS.cur.id)) SETS.cur = null;
 }
@@ -2783,10 +2794,11 @@ function openSet(id, category = '') {
   SETS.curCat = null;
   SETS.cur = z
     ? { id: z.id, category: z.category_id || '', title: z.title, description: z.description || '', mode: z.mode, published: z.published, drawOn: !!z.draw_count, drawN: z.draw_count || 5,
-        unlockQ: z.unlock_quiz_id || '', unlockN: z.unlock_attempts || 1, unlockP: z.unlock_min_percent || '',
+        unlockMode: z.unlock_mode || 'all',
+        conds: SETS.conds.filter(k => k.quiz_id === id).map(k => ({ req: k.required_quiz_id, n: k.attempts, p: k.min_percent || '' })),
         qids: SETS.qq.filter(r => r.quiz_id === id).sort((a, b) => a.position - b.position).map(r => r.question_id),
         sids: new Set(SETS.as.filter(r => r.quiz_id === id).map(r => r.student_id)) }
-    : { id: null, category, title: '', description: '', mode: 'practice', published: false, drawOn: false, drawN: 5, unlockQ: '', unlockN: 1, unlockP: '', qids: [], sids: new Set() };
+    : { id: null, category, title: '', description: '', mode: 'practice', published: false, drawOn: false, drawN: 5, unlockMode: 'all', conds: [], qids: [], sids: new Set() };
   SETS.orig = { qids: [...SETS.cur.qids], sids: new Set(SETS.cur.sids) };
   if (SETS.cur.category) revealCategory(SETS.cur.category);
   renderSets();
@@ -2824,7 +2836,7 @@ function renderSets() {
     const nq = SETS.qq.filter(r => r.quiz_id === z.id).length, ns = SETS.as.filter(r => r.quiz_id === z.id).length;
     return h('div', { class: 'qrow' + (SETS.cur && SETS.cur.id === z.id ? ' sel' : ''), style: `margin-left:${depth * 14}px`, onclick: () => openSet(z.id) },
       h('div', { class: 't' }, h('b', {}, z.title || '(bez nazwy)'), h('span', {}, (z.draw_count ? `🎲 losuje ${Math.min(z.draw_count, nq)} z ${nq} pytań` : `${nq} pytań`) + ` · ${ns} uczniów`
-        + (z.unlock_quiz_id ? ` · 🔒 po ${z.unlock_attempts || 1}× „${plainTitle({ prompt: SETS.list.find(x => x.id === z.unlock_quiz_id)?.title || '?' })}”${z.unlock_min_percent ? ` (≥${z.unlock_min_percent}%)` : ''}` : ''))),
+        + (SETS.conds.some(k => k.quiz_id === z.id) ? ` · 🔒 po ${unlockText(SETS.conds.filter(k => k.quiz_id === z.id), z.unlock_mode, tid => plainTitle({ prompt: SETS.list.find(x => x.id === tid)?.title || '?' }))}` : ''))),
       h('span', { class: 'badge ' + (z.published ? 'on' : '') }, z.published ? 'opublikowany' : 'szkic'));
   };
   const byCat = new Map();
@@ -2988,8 +3000,7 @@ function studentPicker() {
 
 async function saveSet(c, orig) {
   const base = { title: c.title.trim(), description: c.description.trim(), mode: c.mode, published: !!c.published, category_id: c.category || null, draw_count: c.drawOn ? Math.floor(Number(c.drawN)) : null,
-    unlock_quiz_id: c.unlockQ || null, unlock_attempts: c.unlockQ ? Math.floor(Number(c.unlockN)) : null,
-    unlock_min_percent: c.unlockQ && String(c.unlockP).trim() !== '' ? Math.floor(Number(c.unlockP)) : null };
+    unlock_mode: c.unlockMode === 'any' ? 'any' : 'all' };
   let id = c.id;
   if (!id) {
     const r = await sb.from('quizzes').insert(base).select('id').single();
@@ -3008,6 +3019,15 @@ async function saveSet(c, orig) {
     const r = await sb.from('quiz_questions')
       .upsert(c.qids.map((question_id, position) => ({ quiz_id: id, question_id, position })), { onConflict: 'quiz_id,question_id' });
     if (r.error) throw r.error;
+  }
+  {   // warunki odblokowania: zastąp zestaw warunków aktualnym
+    const d = await sb.from('quiz_unlock_conditions').delete().eq('quiz_id', id);
+    if (d.error) throw d.error;
+    if (c.conds.length) {
+      const r = await sb.from('quiz_unlock_conditions').insert(c.conds.map(k => ({
+        quiz_id: id, required_quiz_id: k.req, attempts: Math.floor(Number(k.n)), min_percent: String(k.p).trim() === '' ? null : Math.floor(Number(k.p)) })));
+      if (r.error) throw r.error;
+    }
   }
   const addedS = [...c.sids].filter(x => !orig.sids.has(x)), removedS = [...orig.sids].filter(x => !c.sids.has(x));
   if (removedS.length) {
@@ -3052,26 +3072,44 @@ function setForm() {
   card.append(h('div', { class: 'field' }, h('label', { class: 'opt' }, drawOn, h('span', {}, 'Zestaw losujący – uczeń dostaje losowe pytania z puli')),
     h('div', {}, 'Liczba pytań dla ucznia: ', drawN, drawInfo)));
   syncDraw();
-  // warunek odblokowania: zestaw pojawia się uczniowi dopiero po spełnieniu warunku
-  const unlockSel = h('select'), unlockN = h('input', { type: 'number', min: '1', step: '1', style: 'width:80px' }),
-    unlockP = h('input', { type: 'number', min: '1', max: '100', step: '1', placeholder: 'dowolny', style: 'width:90px' }),
-    unlockInfo = h('div', { class: 'hint' }), unlockRow = h('div', { style: 'margin-top:6px' });
-  unlockSel.append(h('option', { value: '' }, '— brak (zestaw dostępny od razu)'));
-  SETS.list.filter(x => x.id !== c.id && !unlockCycle(SETS.list, c.id, x.id)).forEach(x => unlockSel.append(h('option', { value: x.id }, plainTitle({ prompt: x.title || '(bez nazwy)' }))));
-  unlockSel.value = c.unlockQ; if (unlockSel.value !== c.unlockQ) { c.unlockQ = ''; unlockSel.value = ''; }
-  unlockN.value = c.unlockN; unlockP.value = c.unlockP;
+  // warunki odblokowania: zestaw pojawia się uczniowi dopiero po ich spełnieniu (wszystkich albo któregokolwiek)
+  const condBox = h('div'), unlockInfo = h('div', { class: 'hint', style: 'margin-top:6px' }), modeBox = h('div', { style: 'margin:6px 0' }), addCond = h('button', { class: 'secondary small', type: 'button' }, '+ Dodaj warunek');
+  const titleOf = id => plainTitle({ prompt: SETS.list.find(x => x.id === id)?.title || '?' });
+  const depsMap = () => new Map(SETS.list.map(z => [z.id, SETS.conds.filter(k => k.quiz_id === z.id).map(k => k.required_quiz_id)]));
+  const optionsFor = cur => SETS.list.filter(x => x.id !== c.id && (x.id === cur || !c.conds.some(k => k.req === x.id)) && !unlockCycle(depsMap(), c.id, x.id));
   const syncUnlock = () => {
-    unlockRow.hidden = !c.unlockQ;
-    const src = SETS.list.find(x => x.id === c.unlockQ), n = Math.floor(Number(c.unlockN)) || 0, pr = String(c.unlockP).trim();
-    unlockInfo.textContent = !c.unlockQ ? '' : n < 1 ? '⚠ Podaj liczbę podejść (min. 1).'
-      : `Uczeń zobaczy ten zestaw dopiero po ukończeniu ${n} ${n === 1 ? 'podejścia' : 'podejść'} do „${src ? plainTitle({ prompt: src.title }) : '?'}”${pr ? ` z wynikiem co najmniej ${pr}%` : ''}. Do tego czasu zestaw jest dla niego niewidoczny.`;
+    const ready = c.conds.filter(k => k.req);
+    modeBox.hidden = c.conds.length < 2;
+    addCond.disabled = c.conds.length >= SETS.list.filter(x => x.id !== c.id).length;
+    unlockInfo.textContent = !c.conds.length ? '' : !ready.length ? 'Wybierz zestaw w warunku.'
+      : `Uczeń zobaczy ten zestaw dopiero po spełnieniu ${ready.length > 1 ? (c.unlockMode === 'any' ? 'któregokolwiek z warunków' : 'wszystkich warunków') : 'warunku'}: `
+        + unlockText(ready.map(k => ({ required_quiz_id: k.req, attempts: Math.floor(Number(k.n)) || '?', min_percent: String(k.p).trim() === '' ? null : k.p })), c.unlockMode, titleOf) + '. Do tego czasu zestaw jest dla niego niewidoczny.';
   };
-  unlockSel.onchange = () => { c.unlockQ = unlockSel.value; syncUnlock(); };
-  unlockN.oninput = () => { c.unlockN = unlockN.value; syncUnlock(); };
-  unlockP.oninput = () => { c.unlockP = unlockP.value; syncUnlock(); };
-  unlockRow.append('Wymagana liczba ukończonych podejść: ', unlockN, ' · minimalny wynik w podejściu (%): ', unlockP);
-  card.append(h('div', { class: 'field' }, h('label', {}, 'Warunek odblokowania'), unlockSel, unlockRow, unlockInfo));
-  syncUnlock();
+  const drawConds = () => {
+    condBox.replaceChildren();
+    c.conds.forEach((k, i) => {
+      const sel = h('select'), n = h('input', { type: 'number', min: '1', step: '1', style: 'width:70px' }), pr = h('input', { type: 'number', min: '1', max: '100', step: '1', placeholder: 'dowolny', style: 'width:85px' });
+      sel.append(h('option', { value: '' }, '— wybierz zestaw —'));
+      optionsFor(k.req).forEach(x => sel.append(h('option', { value: x.id }, titleOf(x.id))));
+      sel.value = k.req; n.value = k.n; pr.value = k.p;
+      sel.onchange = () => { k.req = sel.value; drawConds(); };
+      n.oninput = () => { k.n = n.value; syncUnlock(); };
+      pr.oninput = () => { k.p = pr.value; syncUnlock(); };
+      condBox.append(h('div', { class: 'condrow', style: 'display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin:4px 0' },
+        sel, ' ukończone podejścia: ', n, ' · min. wynik (%): ', pr,
+        h('button', { class: 'secondary small', type: 'button', title: 'Usuń warunek', onclick: () => { c.conds.splice(i, 1); drawConds(); } }, '✕')));
+    });
+    syncUnlock();
+  };
+  addCond.onclick = () => { c.conds.push({ req: '', n: 1, p: '' }); drawConds(); };
+  ['all', 'any'].forEach(v => {
+    const r = h('input', { type: 'radio', name: 'umode' + (c.id || 'new'), value: v }); r.checked = c.unlockMode === v;
+    r.onchange = () => { c.unlockMode = v; syncUnlock(); };
+    modeBox.append(h('label', { class: 'opt' }, r, h('span', {}, v === 'all' ? 'Muszą być spełnione wszystkie warunki' : 'Wystarczy spełnić którykolwiek warunek')));
+  });
+  card.append(h('div', { class: 'field' }, h('label', {}, 'Warunki odblokowania'),
+    h('div', { class: 'hint' }, 'Bez warunków zestaw jest dostępny od razu.'), condBox, modeBox, h('div', {}, addCond), unlockInfo));
+  drawConds();
   card.append(field(c.drawOn ? 'Pula pytań' : 'Pytania w zestawie (w kolejności zadawania)', questionPicker(), 'W zestawie losującym kolejność w puli nie ma znaczenia.'));
   card.append(field('Uczniowie, którzy dostają ten zestaw', studentPicker()));
 
@@ -3084,11 +3122,15 @@ function setForm() {
       if (!(n >= 1)) { say('Podaj, ile pytań ma losować zestaw (co najmniej 1).', 'bad'); return; }
       if (c.qids.length && n > c.qids.length) { say(`Zestaw ma losować ${n} pytań, a w puli jest ich tylko ${c.qids.length}.`, 'bad'); return; }
     }
-    if (c.unlockQ) {
-      if (!(Math.floor(Number(c.unlockN)) >= 1)) { say('Podaj wymaganą liczbę ukończonych podejść (co najmniej 1).', 'bad'); return; }
-      const pr = String(c.unlockP).trim();
-      if (pr !== '' && !(Math.floor(Number(pr)) >= 1 && Math.floor(Number(pr)) <= 100)) { say('Wymagany wynik musi być z zakresu 1–100% (albo zostaw pole puste).', 'bad'); return; }
-      if (unlockCycle(SETS.list, c.id, c.unlockQ)) { say('Ten warunek tworzy pętlę (zestawy wzajemnie na siebie czekają).', 'bad'); return; }
+    if (c.conds.length) {
+      for (const k of c.conds) {
+        if (!k.req) { say('Wybierz zestaw w każdym warunku odblokowania (albo usuń pusty warunek).', 'bad'); return; }
+        if (!(Math.floor(Number(k.n)) >= 1)) { say('W warunku odblokowania podaj liczbę ukończonych podejść (co najmniej 1).', 'bad'); return; }
+        const pr = String(k.p).trim();
+        if (pr !== '' && !(Math.floor(Number(pr)) >= 1 && Math.floor(Number(pr)) <= 100)) { say('Wymagany wynik musi być z zakresu 1–100% (albo zostaw pole puste).', 'bad'); return; }
+      }
+      const dm = new Map(SETS.list.map(z => [z.id, SETS.conds.filter(k => k.quiz_id === z.id).map(k => k.required_quiz_id)]));
+      if (c.conds.some(k => unlockCycle(dm, c.id, k.req))) { say('Ten warunek tworzy pętlę (zestawy wzajemnie na siebie czekają).', 'bad'); return; }
     }
     save.disabled = true; say('Zapisywanie…');
     try {
